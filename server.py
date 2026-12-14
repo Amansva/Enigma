@@ -10,9 +10,8 @@ from ultralytics import YOLO
 
 app = FastAPI(title="Enigma Pipe Inspection Server")
 
-# Load custom crack model if present; otherwise fall back to standard YOLOv8n-seg
-MODEL_PATH = os.getenv("CRACK_MODEL_PATH", "crack-yolov8.pt")
-model = YOLO(MODEL_PATH) if os.path.exists(MODEL_PATH) else YOLO("yolov8n-seg.pt")
+MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolo11n.pt")
+model = YOLO(MODEL_PATH)
 
 os.makedirs("inspections", exist_ok=True)
 app.mount("/inspections", StaticFiles(directory="inspections"), name="inspections")
@@ -35,7 +34,7 @@ def preprocess_flash_frame(image_bytes: bytes) -> np.ndarray:
 
 @app.get("/health")
 def health_check():
-    return {"status": "online", "model": MODEL_PATH if os.path.exists(MODEL_PATH) else "yolov8n-seg.pt"}
+    return {"status": "online", "model": MODEL_PATH}
 
 
 @app.post("/upload")
@@ -88,7 +87,7 @@ async def upload_batch(
     tag = "BLOCKED_SCAN" if blocked else f"STEP_{steps}"
     print(
         f"[{timestamp}] [Cycle {cycle} | {tag}] "
-        f"MQ2={mq2} MQ3={mq3} MQ7={mq7} Dist={dist_cm}cm | Cracks={report['detections']}"
+        f"MQ2={mq2} MQ3={mq3} MQ7={mq7} Dist={dist_cm}cm | Objects={report['detections']}"
     )
     return {"status": "OK", "report": report}
 
