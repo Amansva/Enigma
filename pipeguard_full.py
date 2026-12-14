@@ -3,18 +3,29 @@ import os
 import subprocess
 from datetime import datetime
 
+os.environ["KERAS_BACKEND"] = "torch"  # must be set before "import keras"
+
 import cv2
 import joblib
+import keras
 import numpy as np
+import torch
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from sklearn.ensemble import RandomForestClassifier
+from torchvision.models.detection import fasterrcnn_mobilenet_v3_large_fpn
 from ultralytics import YOLO
 
-CRACK_MODEL_PATH = "crack-yolov8.pt"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DCE_MODEL_PATH = os.path.join(BASE_DIR, "dce_model.keras")
+PERSON_MODEL_PATH = os.path.join(BASE_DIR, "fasterrcnn_person_best.pth")
+YOLO_MODEL_PATH = os.path.join(BASE_DIR, "yolo11n.pt")
 GAS_MODEL_PATH = "gas_safety_model_mq257.pkl"
 OUTPUT_DIR = os.path.abspath("integrated_outputs")
-CONF_THRESHOLD = 0.35
+PERSON_CONF = 0.5
+YOLO_CONF = 0.35
+LOW_LIGHT_THRESHOLD = 80  # mean brightness (0-255); only darker frames are enhanced
+ESP_SENSOR_CHANNEL = "mq2"  # which MQ sensor is wired to STM32 PA0: "mq2", "mq5" or "mq7"
 
 # Sensor thresholds (STM32 12-bit ADC: 0 - 4095)
 MQ2_SAFE_MAX = 1200   # Smoke / LPG
@@ -51,7 +62,13 @@ def get_or_train_gas_model():
     joblib.dump(clf, GAS_MODEL_PATH)
     return clf
 
-crack_model = YOLO(CRACK_MODEL_PATH)
+dce_model = keras.models.load_model(DCE_MODEL_PATH, compile=False)
+
+person_model = fasterrcnn_mobilenet_v3_large_fpn(weights=None, weights_backbone=None, num_classes=2)
+person_model.load_state_dict(torch.load(PERSON_MODEL_PATH, map_location="cpu", weights_only=True))
+person_model.eval()
+
+yolo_model = YOLO(YOLO_MODEL_PATH)
 gas_model = get_or_train_gas_model()
 
 state = {
@@ -62,26 +79,62 @@ state = {
     "human_safe": True,
     "gas_confidence": 99.0,
     "gas_diagnosis": "All gas levels (MQ-2, MQ-5, MQ-7) within safe limits. Suitable for human entry.",
-    "crack_count": 0,
-    "crack_pixels": 0,
-    "overall_verdict": "SAFE ENVIRONMENT — CLEAR FOR HUMAN ENTRY",
+    "person_count": 0,
+    "object_count": 0,
+    "objects": "none",
+    "overall_verdict": "STANDBY — NO IMAGE PROCESSED YET",
     "saved_file": "No image processed yet",
     "output_dir": OUTPUT_DIR,
     "orig_b64": "",
     "bright_b64": "",
-    "crack_b64": ""
+    "person_b64": "",
+    "object_b64": ""
 }
 
 def to_b64(img: np.ndarray) -> str:
     _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])
     return base64.b64encode(buf).decode("utf-8")
 
-def brighten_image(img: np.ndarray) -> np.ndarray:
-    table = np.array([((i / 255.0) ** (1.0 / 1.35)) * 255 for i in range(256)], dtype="uint8")
-    g = cv2.LUT(img, table)
-    l, a, b = cv2.split(cv2.cvtColor(g, cv2.COLOR_BGR2LAB))
-    l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(l)
-    return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+# ============ SECTION 1: LOW-LIGHT ENHANCEMENT (dce_model.keras) ============
+def enhance_image(img: np.ndarray) -> np.ndarray:
+    if img.mean() >= LOW_LIGHT_THRESHOLD:
+        return img.copy()  # already well lit: enhancing would wash it out
+
+    h, w = img.shape[:2]
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype("float32") / 255.0
+    small = cv2.resize(rgb, (256, 256))[None]
+    curves = keras.ops.convert_to_numpy(dce_model(small, training=False))[0]  # 256x256x24
+
+    out = rgb
+    for i in range(8):  # apply the 8 curve maps at full resolution
+        r = cv2.resize(curves[..., i * 3:i * 3 + 3], (w, h))
+        out = out + r * (out * out - out)
+    out = (np.clip(out, 0, 1) * 255).astype("uint8")
+    return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
+
+# ============ SECTION 2: PERSON DETECTION (fasterrcnn_person_best.pth) ============
+def detect_persons(img: np.ndarray):
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    tensor = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+    with torch.inference_mode():
+        out = person_model([tensor])[0]
+
+    annotated, count = img.copy(), 0
+    for box, label, score in zip(out["boxes"], out["labels"], out["scores"]):
+        if label.item() != 1 or score.item() < PERSON_CONF:
+            continue
+        x1, y1, x2, y2 = map(int, box.tolist())
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.putText(annotated, f"person {score.item():.2f}", (x1, max(y1 - 6, 50)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        count += 1
+    return annotated, count
+
+# ============ SECTION 3: OBJECT DETECTION (yolo11n.pt) ============
+def detect_objects(img: np.ndarray):
+    res = yolo_model.predict(img, conf=YOLO_CONF, verbose=False)[0]
+    names = [res.names[int(c)] for c in res.boxes.cls]
+    return res.plot(), names
 
 def analyze_gas_safety(mq2: int, mq5: int, mq7: int):
     feats = np.array([[mq2, mq5, mq7]])
@@ -116,41 +169,40 @@ def run_full_inspection(img_bytes: bytes, mq2: int, mq5: int, mq7: int) -> dict:
         raw = cv2.resize(raw, (960, int(h * scale)))
         h, w = raw.shape[:2]
 
-    # Model 1: Low-Light Brightening (Gamma + CLAHE)
-    bright = brighten_image(raw)
-
-    # Model 2: Structural Crack Segmentation (crack-yolov8.pt)
-    res = crack_model.predict(bright, conf=CONF_THRESHOLD, verbose=False)[0]
-    annotated = res.plot()
-    cnt = len(res.boxes) if res.boxes is not None else 0
-    px = int(sum(m.sum().item() for m in res.masks.data)) if getattr(res, "masks", None) is not None else 0
-
-    # Model 3: Multi-Gas Survivability Classifier (MQ-2, MQ-5, MQ-7)
+    bright = enhance_image(raw)                       # Model 1
+    person_img, frcnn_count = detect_persons(bright)  # Model 2
+    object_img, names = detect_objects(bright)        # Model 3
     is_safe, conf, diag = analyze_gas_safety(mq2, mq5, mq7)
 
-    # Save 3-panel comparison strip to disk
-    p1, p2, p3 = raw.copy(), bright.copy(), annotated.copy()
-    for panel, title, col in [
-        (p1, "1. ORIGINAL INPUT", (30, 41, 59)),
-        (p2, "2. CLAHE BRIGHTENED", (3, 105, 161)),
-        (p3, f"3. CRACK AI ({cnt} found) | GAS: {'SAFE' if is_safe else 'UNSAFE'}", (22, 101, 52) if (is_safe and cnt == 0) else (153, 27, 27))
+    # Either detector seeing a person counts
+    persons = max(frcnn_count, names.count("person"))
+    objects = [n for n in names if n != "person"]
+
+    # Save 4-panel comparison strip to disk
+    panels = []
+    for img, title, col in [
+        (raw, "1. ORIGINAL", (30, 41, 59)),
+        (bright, "2. ENHANCED", (3, 105, 161)),
+        (person_img, f"3. PERSONS: {frcnn_count}", (153, 27, 27) if frcnn_count else (22, 101, 52)),
+        (object_img, f"4. OBJECTS: {len(names)}", (30, 41, 59)),
     ]:
+        panel = img.copy()
         cv2.rectangle(panel, (0, 0), (w, 38), col, -1)
         cv2.putText(panel, title, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+        panels.append(panel)
 
-    combined_strip = np.hstack((p1, p2, p3))
-    filename = f"inspection_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+    filename = f"inspection_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jpg"
     full_save_path = os.path.join(OUTPUT_DIR, filename)
-    cv2.imwrite(full_save_path, combined_strip)
+    cv2.imwrite(full_save_path, np.hstack(panels))
 
-    if not is_safe and cnt > 0:
-        verdict = "CRITICAL DANGER — ACTIVE GAS LEAK AT STRUCTURAL CRACK"
+    if persons and not is_safe:
+        verdict = "CRITICAL — PERSON DETECTED IN UNSAFE ATMOSPHERE"
     elif not is_safe:
         verdict = "UNSAFE ENVIRONMENT — TOXIC / FLAMMABLE GAS DETECTED"
-    elif cnt > 0:
-        verdict = "STRUCTURAL WARNING — CRACK DETECTED (AIR CURRENTLY SAFE)"
+    elif persons:
+        verdict = "PERSON DETECTED IN PIPE (GAS CURRENTLY SAFE)"
     else:
-        verdict = "SAFE ENVIRONMENT — CLEAR FOR HUMAN ENTRY"
+        verdict = "GAS LEVELS SAFE — NO PERSON DETECTED"
 
     state.update({
         "timestamp": datetime.now().strftime("%I:%M:%S %p"),
@@ -160,24 +212,44 @@ def run_full_inspection(img_bytes: bytes, mq2: int, mq5: int, mq7: int) -> dict:
         "human_safe": is_safe,
         "gas_confidence": conf,
         "gas_diagnosis": diag,
-        "crack_count": cnt,
-        "crack_pixels": px,
+        "person_count": persons,
+        "object_count": len(objects),
+        "objects": ", ".join(sorted(set(objects))) or "none",
         "overall_verdict": verdict,
         "saved_file": full_save_path,
         "orig_b64": to_b64(raw),
         "bright_b64": to_b64(bright),
-        "crack_b64": to_b64(annotated)
+        "person_b64": to_b64(person_img),
+        "object_b64": to_b64(object_img)
     })
-    return state
+    return dict(state)
 
 @app.post("/upload")
-async def esp32_upload(image2: UploadFile = File(...), mq2: int = Form(300), mq5: int = Form(280), mq7: int = Form(240)):
-    r = run_full_inspection(await image2.read(), mq2, mq5, mq7)
+async def esp32_upload(
+    image1: UploadFile = File(None),
+    image2: UploadFile = File(None),
+    image3: UploadFile = File(None),
+    sensor: int = Form(None),
+    mq2: int = Form(300),
+    mq5: int = Form(280),
+    mq7: int = Form(240),
+):
+    gas = {"mq2": mq2, "mq5": mq5, "mq7": mq7}
+    if sensor is not None:
+        gas[ESP_SENSOR_CHANNEL] = sensor
+
+    results = [run_full_inspection(await f.read(), **gas) for f in (image1, image2, image3) if f]
+    if not results:
+        return JSONResponse({"status": "error", "message": "No image received"}, status_code=400)
+
+    # Show the worst frame on the dashboard
+    worst = max(results, key=lambda r: r["person_count"])
+    state.update(worst)
     return {
-        "human_safe": r["human_safe"],
-        "crack_count": r["crack_count"],
-        "verdict": r["overall_verdict"],
-        "command": "F" if (r["human_safe"] and r["crack_count"] == 0) else "S"
+        "human_safe": worst["human_safe"],
+        "person_count": worst["person_count"],
+        "verdict": worst["overall_verdict"],
+        "command": "F" if (worst["human_safe"] and worst["person_count"] == 0) else "S"
     }
 
 @app.post("/test_manual")
@@ -254,7 +326,7 @@ async def dashboard():
         .pill-danger.active { opacity: 1; border-color: #fca5a5; box-shadow: 0 0 28px rgba(239, 68, 68, 0.65); animation: pulse 1.2s infinite; }
         @keyframes pulse { 50% { transform: scale(1.02); } }
 
-        .kpi-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 20px; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 16px; margin-bottom: 20px; }
         .kpi {
             background: var(--surface);
             border: 1px solid var(--border);
@@ -336,7 +408,7 @@ async def dashboard():
         .run-btn:hover { background: linear-gradient(135deg, #3b82f6, #2563eb); }
         .run-btn:disabled { opacity: 0.6; cursor: wait; }
 
-        .vision-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+        .vision-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
         .vision-card {
             background: var(--surface);
             border: 1px solid var(--border);
@@ -372,7 +444,7 @@ async def dashboard():
     <div class="header">
         <div class="brand">
             <h1>PipeGuard AI <span class="badge-sub">3-Model Fusion Engine</span></h1>
-            <div id="vd" class="verdict">SAFE ENVIRONMENT — CLEAR FOR HUMAN ENTRY</div>
+            <div id="vd" class="verdict">STANDBY — NO IMAGE PROCESSED YET</div>
         </div>
         <div class="safety-cluster">
             <div id="gb" class="status-pill pill-safe active">SAFE FOR HUMANS TO ENTER</div>
@@ -384,17 +456,18 @@ async def dashboard():
         <div class="kpi"><div class="kpi-label">MQ-2 Sensor</div><div id="m2" class="kpi-val">320</div><div class="kpi-sub">Smoke / LPG (Limit: 1200)</div></div>
         <div class="kpi"><div class="kpi-label">MQ-5 Sensor</div><div id="m5" class="kpi-val">290</div><div class="kpi-sub">Methane / Gas (Limit: 1100)</div></div>
         <div class="kpi"><div class="kpi-label">MQ-7 Sensor</div><div id="m7" class="kpi-val">250</div><div class="kpi-sub">Carbon Monoxide (Limit: 1000)</div></div>
-        <div class="kpi"><div class="kpi-label">Structural Cracks</div><div id="cr" class="kpi-val">0</div><div id="crPx" class="kpi-sub">0 px segmented area</div></div>
+        <div class="kpi"><div class="kpi-label">People Detected</div><div id="pc" class="kpi-val">0</div><div class="kpi-sub">Faster R-CNN + YOLO11n</div></div>
+        <div class="kpi"><div class="kpi-label">Other Objects</div><div id="oc" class="kpi-val">0</div><div id="on" class="kpi-sub">none</div></div>
         <div class="kpi"><div class="kpi-label">Gas AI Confidence</div><div id="cf" class="kpi-val">99%</div><div id="ts" class="kpi-sub">Standby</div></div>
     </div>
 
     <div class="diag-bar">
-        <div><strong>Multi-Gas & Structural Diagnosis:</strong> <span id="dg">All gas sensors within safe limits.</span></div>
+        <div><strong>Multi-Gas Diagnosis:</strong> <span id="dg">All gas sensors within safe limits.</span></div>
         <button type="button" class="folder-btn" onclick="fetch('/open_folder', {method:'POST'})">Open Saved Outputs Folder</button>
     </div>
 
     <div class="control-panel">
-        <div class="control-title">Inspect Single Image + Multi-Gas Telemetry (Runs CLAHE Brightening + YOLOv8 Crack + MQ-2/5/7 AI)</div>
+        <div class="control-title">Inspect Single Image + Gas Telemetry (Low-Light Enhance + Person Detection + Object Detection)</div>
         <form id="fm" class="form-row">
             <label class="file-box">
                 <input type="file" id="imgInput" name="image" accept="image/*" required />
@@ -416,17 +489,24 @@ async def dashboard():
             </div>
         </div>
         <div class="vision-card">
-            <div class="vision-head"><span>2. LOW-LIGHT BRIGHTENED</span><span style="color:#38bdf8;">Gamma + CLAHE</span></div>
+            <div class="vision-head"><span>2. LOW-LIGHT ENHANCED</span><span style="color:#38bdf8;">dce_model.keras</span></div>
             <div class="vision-body">
                 <img id="imgBright" alt="Brightened" />
-                <div id="ph2" class="placeholder">Enhanced shadow & crack visibility appears here</div>
+                <div id="ph2" class="placeholder">Enhanced image appears here</div>
             </div>
         </div>
         <div class="vision-card">
-            <div class="vision-head"><span>3. CRACK SEGMENTATION</span><span style="color:#4ade80;">crack-yolov8.pt</span></div>
+            <div class="vision-head"><span>3. PERSON DETECTION</span><span style="color:#f87171;">Faster R-CNN</span></div>
             <div class="vision-body">
-                <img id="imgCrack" alt="Crack AI" />
-                <div id="ph3" class="placeholder">Detected crack masks & bounding boxes appear here</div>
+                <img id="imgPerson" alt="Persons" />
+                <div id="ph3" class="placeholder">Detected people appear here</div>
+            </div>
+        </div>
+        <div class="vision-card">
+            <div class="vision-head"><span>4. OBJECT DETECTION</span><span style="color:#4ade80;">yolo11n.pt</span></div>
+            <div class="vision-body">
+                <img id="imgObject" alt="Objects" />
+                <div id="ph4" class="placeholder">Detected objects appear here</div>
             </div>
         </div>
     </div>
@@ -436,8 +516,9 @@ async def dashboard():
             document.getElementById('m2').innerText = d.mq2;
             document.getElementById('m5').innerText = d.mq5;
             document.getElementById('m7').innerText = d.mq7;
-            document.getElementById('cr').innerText = d.crack_count;
-            document.getElementById('crPx').innerText = d.crack_pixels + ' px segmented area';
+            document.getElementById('pc').innerText = d.person_count;
+            document.getElementById('oc').innerText = d.object_count;
+            document.getElementById('on').innerText = d.objects;
             document.getElementById('cf').innerText = d.gas_confidence + '%';
             document.getElementById('dg').innerText = d.gas_diagnosis;
             document.getElementById('vd').innerText = d.overall_verdict;
@@ -457,10 +538,15 @@ async def dashboard():
                 document.getElementById('imgBright').style.display = 'block';
                 document.getElementById('ph2').style.display = 'none';
             }
-            if (d.crack_b64) {
-                document.getElementById('imgCrack').src = 'data:image/jpeg;base64,' + d.crack_b64;
-                document.getElementById('imgCrack').style.display = 'block';
+            if (d.person_b64) {
+                document.getElementById('imgPerson').src = 'data:image/jpeg;base64,' + d.person_b64;
+                document.getElementById('imgPerson').style.display = 'block';
                 document.getElementById('ph3').style.display = 'none';
+            }
+            if (d.object_b64) {
+                document.getElementById('imgObject').src = 'data:image/jpeg;base64,' + d.object_b64;
+                document.getElementById('imgObject').style.display = 'block';
+                document.getElementById('ph4').style.display = 'none';
             }
         }
 
@@ -509,4 +595,4 @@ async def dashboard():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=5000)
